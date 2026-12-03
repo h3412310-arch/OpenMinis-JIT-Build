@@ -1,0 +1,96 @@
+name: Dynamic JIT kernel preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: openminis-jit-kernel
+  cancel-in-progress: false
+jobs:
+  kernel:
+    runs-on: macos-15-arm64
+    timeout-minutes: 60
+    steps:
+      - name: Checkout pinned OpenMinis only
+        uses: actions/checkout@v4
+        with:
+          repository: OpenMinis/OpenMinis
+          ref: 1a71df0f381cefde80bf912b723de6f9831bc177
+          submodules: false
+          persist-credentials: false
+      - name: Verify source and initialize only iSH subtree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1a71df0f381cefde80bf912b723de6f9831bc177
+          git submodule update --init --recursive -- deps/ish
+          test "$(git -C deps/ish rev-parse HEAD)" = 0fd17a135e78b7a0cf08a4f5831217bbb76ed22f
+          test ! -e deps/proot/.git
+      - name: Install build tools on standard GitHub macOS
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          brew install ninja llvm libarchive pkgconf meson
+      - name: Enable dynamic emission in exactly two executable option lines
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('deps/build_ish.sh')
+          lines = p.read_text().splitlines(keepends=True)
+          matches = [i for i, line in enumerate(lines) if line.strip() == '-Djit_emit=false']
+          assert len(matches) == 2, matches
+          for i in matches:
+              lines[i] = lines[i].replace('-Djit_emit=false', '-Djit_emit=true')
+          p.write_text(''.join(lines))
+          assert sum(line.strip() == '-Djit_emit=true' for line in lines) == 2
+          PY
+          git diff --check
+          git diff -- deps/build_ish.sh
+      - name: Build iPhoneOS arm64 static kernel
+        run: bash deps/build_ish.sh release
+      - name: Verify dynamic JIT options and required artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p build-manifest
+          meson introspect deps/ish/build-ios --buildoptions > build-manifest/meson-buildoptions.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          opts = {o['name']: o['value'] for o in json.loads(Path('build-manifest/meson-buildoptions.json').read_text())}
+          assert opts['jit'] is True, opts.get('jit')
+          assert opts['jit_emit'] is True, opts.get('jit_emit')
+          for p in ['deps/libs/libish.a', 'deps/libs/libish_emu.a', 'deps/libs/libfakefs.a', 'deps/libs/libish_aot.a', 'deps/include/ish/ish.h', 'deps/resources/libvdso.so.elf']:
+              assert Path(p).is_file() and Path(p).stat().st_size > 0, p
+          print('VERIFIED: jit=true jit_emit=true; required static libraries, headers and VDSO present')
+          PY
+          {
+            echo 'Kernel preflight only; NOT an IPA or existing-app injection.'
+            echo 'Dynamic execution authorization is required on iOS.'
+            echo 'No AOT assembly fallback in dynamic emission mode; may be slower.'
+            echo "OpenMinis=$(git rev-parse HEAD)"
+            echo "iSH=$(git -C deps/ish rev-parse HEAD)"
+            echo "RUN_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            uname -a
+            xcodebuild -version
+            meson --version
+            git -C deps/ish submodule status --recursive
+          } > build-manifest/BUILD-MANIFEST.txt
+          git diff -- deps/build_ish.sh > build-manifest/dynamic-jit.patch
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          files = [p for root in ['deps/libs', 'deps/include', 'deps/resources'] for p in Path(root).rglob('*') if p.is_file()]
+          Path('build-manifest/SHA256.json').write_text(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}, indent=2))
+          PY
+          cat build-manifest/BUILD-MANIFEST.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified kernel libraries headers VDSO and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMinis-dynamic-JIT-kernel-arm64
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            deps/libs/
+            deps/include/
+            deps/resources/
+            build-manifest/
