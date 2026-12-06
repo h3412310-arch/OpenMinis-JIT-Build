@@ -69,7 +69,8 @@ jobs:
           test -f "$app/Info.plist"
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
           test -s "$app/$exe"
-          xcrun lipo -verify_arch arm64 "$app/$exe"
+          archs="$(xcrun lipo -archs "$app/$exe")"
+          case " $archs " in *' arm64 '*) ;; *) printf 'Expected arm64, got: %s\n' "$archs" >&2; exit 1 ;; esac
           mkdir -p "$RUNNER_TEMP/ipa-stage/Payload" "$GITHUB_WORKSPACE/ipa-output"
           ditto "$app" "$RUNNER_TEMP/ipa-stage/Payload/Minis.app"
           (cd "$RUNNER_TEMP/ipa-stage" && ditto -c -k --keepParent Payload "$GITHUB_WORKSPACE/ipa-output/OpenMinis-JIT-unsigned.ipa")
