@@ -41,6 +41,26 @@ jobs:
             xcrun -sdk iphoneos metal --version
           fi
           cp src/ios/Configs/ProviderCustomization.xcconfig.example src/ios/Configs/ProviderCustomization.xcconfig
+      - name: Set iOS bundle IDs and guard the App Group migration
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from collections import Counter
+          from pathlib import Path
+          app = Path('src/ios/MinisApp.swift')
+          text = app.read_text()
+          old = '        let container = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.com.openminis.app")!'
+          new = '        guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.com.openminis.app") else { return }'
+          assert text.count(old) == 1
+          app.write_text(text.replace(old, new, 1))
+          project = Path('src/ios/Minis.xcodeproj/project.pbxproj')
+          text = project.read_text()
+          pattern = r'(PRODUCT_BUNDLE_IDENTIFIER = )com\.openminis\.app(\.(?:FileProvider|AgentWidget|ShareExtension))?(;)'
+          assert Counter(m.group(2) or '' for m in re.finditer(pattern, text)) == {'': 2, '.FileProvider': 2, '.AgentWidget': 2, '.ShareExtension': 2}
+          project.write_text(re.sub(pattern, lambda m: m[1] + 'com.openminis.jit' + (m[2] or '') + m[3], text))
+          PY
+          git diff --check
       - name: Build native dependencies and enable upstream dynamic JIT build option
         run: |
           set -euo pipefail
@@ -67,6 +87,16 @@ jobs:
           xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/minis-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           app="$RUNNER_TEMP/minis-build/Build/Products/Release-iphoneos/Minis.app"
           test -f "$app/Info.plist"
+          python3 - "$app" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          app = Path(sys.argv[1])
+          expected = {'Info.plist': '', 'PlugIns/MinisFileProvider.appex/Info.plist': '.FileProvider', 'PlugIns/AgentWidgetExtension.appex/Info.plist': '.AgentWidget', 'PlugIns/MinisShare.appex/Info.plist': '.ShareExtension'}
+          for path, suffix in expected.items():
+              bundle_id = plistlib.loads((app / path).read_bytes())['CFBundleIdentifier']
+              assert bundle_id == 'com.openminis.jit' + suffix, (path, bundle_id)
+              print(bundle_id)
+          PY
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
           test -s "$app/$exe"
           archs="$(xcrun lipo -archs "$app/$exe")"
@@ -78,6 +108,7 @@ jobs:
           unzip -p ipa-output/OpenMinis-JIT-unsigned.ipa Payload/Minis.app/Info.plist >/dev/null
           (cd ipa-output && shasum -a 256 OpenMinis-JIT-unsigned.ipa > SHA256SUMS)
           git diff -- deps/build_ish.sh > ipa-output/dynamic-jit.patch
+          git diff -- src/ios/MinisApp.swift src/ios/Minis.xcodeproj/project.pbxproj > ipa-output/bundle-and-migration.patch
           cp LICENSE THIRD_PARTY_LICENSES.md ipa-output/
           printf '%s\n' 'Unsigned build. Device installation and runtime JIT authorization are not verified.' 'OpenMinis source: https://github.com/OpenMinis/OpenMinis/tree/1a71df0f381cefde80bf912b723de6f9831bc177' 'iSH source: https://github.com/OpenMinis/ish-arm64/tree/0fd17a135e78b7a0cf08a4f5831217bbb76ed22f' > ipa-output/BUILD-NOTES.txt
       - uses: actions/upload-artifact@v4
