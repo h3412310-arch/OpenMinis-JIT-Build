@@ -15,6 +15,10 @@ jobs:
           repository: OpenMinis/OpenMinis
           ref: 1a71df0f381cefde80bf912b723de6f9831bc177
           persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: deps/rclone-mobile/go.mod
+          cache: false
       - name: Verify source and toolchain
         run: |
           set -euo pipefail
