@@ -1,0 +1,905 @@
+diff --git a/asbestos/asbestos.c b/asbestos/asbestos.c
+index 061fa99..1d75fa4 100644
+--- a/asbestos/asbestos.c
++++ b/asbestos/asbestos.c
+@@ -378,8 +378,8 @@ void dump_watch_hits_for(uint64_t addr) {
+ void jit_highbit_alert(struct cpu_state *cpu) { (void)cpu; }
+ 
+ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block *block);
+-static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *block);
+-static void fiber_free_jetsam(struct asbestos *asbestos);
++static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *block, bool recyclable);
++static void fiber_free_jetsam(struct asbestos *asbestos, bool recyclable);
+ static void fiber_resize_hash(struct asbestos *asbestos, size_t new_size);
+ 
+ struct asbestos *asbestos_new(struct mmu *mmu) {
+@@ -395,16 +395,16 @@ struct asbestos *asbestos_new(struct mmu *mmu) {
+     return asbestos;
+ }
+ 
+-void asbestos_free(struct asbestos *asbestos) {
++static void asbestos_destroy(struct asbestos *asbestos, bool final_mm) {
+     for (size_t i = 0; i < asbestos->hash_size; i++) {
+         struct fiber_block *block, *tmp;
+         if (list_null(&asbestos->hash[i]))
+             continue;
+         list_for_each_entry_safe(&asbestos->hash[i], block, tmp, chain) {
+-            fiber_block_free(asbestos, block);
++            fiber_block_free(asbestos, block, final_mm);
+         }
+     }
+-    fiber_free_jetsam(asbestos);
++    fiber_free_jetsam(asbestos, final_mm);
+ #ifdef ISH_JIT
+     jit_asbestos_free(asbestos);
+ #endif
+@@ -413,6 +413,14 @@ void asbestos_free(struct asbestos *asbestos) {
+     free(asbestos);
+ }
+ 
++void asbestos_free(struct asbestos *asbestos) {
++    asbestos_destroy(asbestos, false);
++}
++
++void asbestos_free_final(struct asbestos *asbestos) {
++    asbestos_destroy(asbestos, true);
++}
++
+ static inline struct list *blocks_list(struct asbestos *asbestos, page_t page, int i) {
+     // TODO is this a good hash function?
+     return &asbestos->page_hash[page % FIBER_PAGE_HASH_SIZE].blocks[i];
+@@ -581,7 +589,11 @@ static struct fiber_block *fiber_block_compile(addr_t ip, struct tlb *tlb) {
+     // this function entry, emit one prebuilt gadget covering the whole function
+     // instead of the normal gadget stream. Lossless: no registration → normal
+     // compile. State stays in guest semantics (spec_fn only touches cpu/tlb).
+-    if (native_offload_prebuilt_active()) {
++    if (
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++            !jit_recycle_active() &&
++#endif
++            native_offload_prebuilt_active()) {
+         prebuilt_fn spec = native_offload_prebuilt_lookup(ip);
+         if (spec != NULL) {
+             gen_prebuilt_block(&state, (void *) spec);
+@@ -734,7 +746,7 @@ static struct fiber_block *fiber_block_compile_protected(struct asbestos *asbest
+         if (crossed && mmu_mark_code_page(mmu, PAGE(block->end_addr)) > 0) {
+             // Tail page was unprotected while we read it; now that it's
+             // marked, recompile so both pages are covered by the seqlock.
+-            fiber_block_free(NULL, block);
++            fiber_block_free(NULL, block, true);
+             continue;
+         }
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+@@ -747,7 +759,7 @@ static struct fiber_block *fiber_block_compile_protected(struct asbestos *asbest
+             return block;  // pathological churn; accept (pre-W^X behavior)
+         }
+         atomic_fetch_add_explicit(&st_wx_retries, 1, memory_order_relaxed);
+-        fiber_block_free(NULL, block);
++        fiber_block_free(NULL, block, true);
+     }
+ }
+ #endif
+@@ -776,21 +788,25 @@ static void fiber_block_disconnect(struct asbestos *asbestos, struct fiber_block
+     }
+ }
+ 
+-static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *block) {
++static void fiber_block_free(struct asbestos *asbestos, struct fiber_block *block, bool recyclable) {
+     fiber_block_disconnect(asbestos, block);
+ #ifdef ISH_JIT
+-    jit_block_free(block);
++    jit_block_free(block, recyclable);
++#else
++    (void) recyclable;
+ #endif
+     free(block);
+ }
+ 
+-static void fiber_free_jetsam(struct asbestos *asbestos) {
++static void fiber_free_jetsam(struct asbestos *asbestos, bool recyclable) {
+     struct fiber_block *block, *tmp;
+     uint64_t freed = 0;
+     list_for_each_entry_safe(&asbestos->jetsam, block, tmp, jetsam) {
+         list_remove(&block->jetsam);
+ #ifdef ISH_JIT
+-        jit_block_free(block);
++        jit_block_free(block, recyclable);
++#else
++    (void) recyclable;
+ #endif
+         free(block);
+         freed++;
+@@ -813,7 +829,13 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+     read_wrlock(&asbestos->jetsam_lock);
+ 
+     // Use persistent block cache and frame from TLB; invalidate when blocks are jetsam'd
+-    bool caches_stale = (tlb->block_cache_gen != asbestos->invalidate_gen);
++    bool recycle = false;
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++    recycle = jit_recycle_active();
++#endif
++    // Never consume the persistent cache in reuse mode (even if two mmus
++    // have equal invalidate_gen, or the counter has wrapped while asleep).
++    bool caches_stale = recycle || (tlb->block_cache_gen != asbestos->invalidate_gen);
+     struct fiber_block **cache = tlb->block_cache;
+     if (caches_stale) {
+         memset(cache, 0, sizeof(tlb->block_cache));
+@@ -925,7 +947,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+         // is registered, no target matches, or a handler declines, we fall
+         // through to the normal gadget path below. No env gate — the scan is
+         // skipped entirely unless a target is registered (native_offload_sym_active).
+-        if (native_offload_sym_active()) {
++        if (!recycle && native_offload_sym_active()) {
+             // Refresh TLB before any bypass translation: after fork/mmap the
+             // page table may have changed and stale entries point into the
+             // parent's CoW pages. Handlers do value-copy that needs fresh TLB.
+@@ -961,21 +983,21 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+             // fresh one on every dispatch (diagnostic tool for stale-translation
+             // hypotheses; the old blocks pile up in the hash until jetsam).
+             static int no_block_cache = -1;
+-            if (no_block_cache == -1) {
++            if (!recycle && no_block_cache == -1) {
+                 const char *e = getenv("ISH_NO_BLOCK_CACHE");
+                 no_block_cache = e ? atoi(e) : 0;
+             }
+             // ISH_NO_JIT_REUSE=1: compile fresh for guest-JIT-pool addresses
+             // only (diagnostic: localizes stale-translation suspects).
+             static int no_jit_reuse = -1;
+-            if (no_jit_reuse == -1) {
++            if (!recycle && no_jit_reuse == -1) {
+                 const char *e = getenv("ISH_NO_JIT_REUSE");
+                 no_jit_reuse = (e && e[0] == '1') ? 1 : 0;
+             }
+             size_t cache_index = fiber_cache_hash(ip);
+-            block = cache[cache_index];
+-            if (no_block_cache >= 2 ||
+-                    (no_jit_reuse && ip >= 0xc0000000ULL && ip < 0xe0000000ULL)) {
++            block = recycle ? NULL : cache[cache_index];
++            if (!recycle && (no_block_cache >= 2 ||
++                    (no_jit_reuse && ip >= 0xc0000000ULL && ip < 0xe0000000ULL))) {
+                 lock(&asbestos->lock);
+                 block = fiber_block_compile(ip, tlb);
+                 if (block == NULL) {
+@@ -1014,14 +1036,15 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+                 } else {
+                     TRACE("%d %08x --- missed cache\n", current_pid(), ip);
+                 }
+-                cache[cache_index] = block;
++                if (!recycle)
++                    cache[cache_index] = block;
+                 unlock(&asbestos->lock);
+             }
+         }
+         // ISH_NO_CHAIN=1: never patch direct-jump chains between blocks, so
+         // every block exit returns to this dispatch loop (diagnostic).
+         static int no_chain = -1;
+-        if (no_chain == -1) {
++        if (!recycle && no_chain == -1) {
+             const char *e = getenv("ISH_NO_CHAIN");
+             no_chain = (e && e[0] == '1') ? 1 : 0;
+         }
+@@ -1029,13 +1052,19 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+         // every dispatch so `ret` gadgets can never jump via a cached entry
+         // (diagnostic).
+         static int no_retcache = -1;
+-        if (no_retcache == -1) {
++        if (!recycle && no_retcache == -1) {
+             const char *e = getenv("ISH_NO_RETCACHE");
+             no_retcache = (e && e[0] == '1') ? 1 : 0;
+         }
+-        if (no_retcache)
++        if (recycle || no_retcache)
+             memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
+-        struct fiber_block *last_block = no_chain ? NULL : frame->last_block;
++#ifdef GUEST_ARM64
++        if (recycle) {
++            frame->last_block = NULL;
++            frame->fault_stream = 0;
++        }
++#endif
++        struct fiber_block *last_block = (recycle || no_chain) ? NULL : frame->last_block;
+         if (block != NULL && last_block != NULL &&
+                 !last_block->is_jetsam && !block->is_jetsam &&
+                 (last_block->jump_ip[0] != NULL ||
+@@ -1107,6 +1136,10 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+         in_jit = 1;
+ #ifdef ISH_JIT
+         jit_exec_ready();
++        // Synchronize this CPU's instruction stream after publication under
++        // the asbestos lock. No inter-block native or gadget links in mode.
++        if (recycle)
++            __asm__ volatile("isb" ::: "memory");
+ #endif
+         interrupt = fiber_enter(block, frame, tlb);
+         in_jit = 0;
+@@ -1225,7 +1258,7 @@ static int cpu_single_step(struct cpu_state *cpu, struct tlb *tlb) {
+ #endif
+     int interrupt = fiber_enter(block, &frame, tlb);
+     *cpu = frame.cpu;
+-    fiber_block_free(NULL, block);
++    fiber_block_free(NULL, block, true);
+     if (interrupt == INT_NONE)
+         interrupt = INT_DEBUG;
+     return interrupt;
+@@ -1239,6 +1272,12 @@ static int cpu_single_step(struct cpu_state *cpu, struct tlb *tlb) {
+ // back (INT_PREBUILT_RET) exactly when the callee returns. PC/LR are saved and
+ // restored so the spec_fn resumes cleanly.
+ uint64_t prebuilt_call(struct cpu_state *cpu, struct tlb *tlb, addr_t target_pc) {
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++    // Experiment never installs these blocks. Fail closed if a new caller
++    // bypasses that restriction instead of reusing the outer signal state.
++    if (jit_recycle_active())
++        abort();
++#endif
+     // The caller (a prebuilt spec_fn) runs on tlb->frame->cpu, driven by the
+     // gadget inside an *outer* cpu_step_to_interrupt. We must run the callee
+     // WITHOUT disturbing that outer frame: cpu_step_to_interrupt copies the
+@@ -1280,6 +1319,9 @@ uint64_t prebuilt_call(struct cpu_state *cpu, struct tlb *tlb, addr_t target_pc)
+ #endif
+ 
+ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++    bool admitted = jit_recycle_enter();
++#endif
+     ish_thread_marker = 1;
+     if (cpu->poked_ptr == NULL)
+         cpu->poked_ptr = &cpu->_poked;
+@@ -1295,6 +1337,12 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+     struct asbestos *asbestos = cpu->mmu->asbestos;
+     __atomic_add_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
+     tlb_refresh(tlb, cpu->mmu);
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++    // The single-step path generates only gadgets on a zeroed stack frame;
++    // it does not pass through cpu_step_to_interrupt's cache initialization.
++    if (admitted && CPU_HAS_SINGLE_STEP)
++        memset(tlb->block_cache, 0, sizeof(tlb->block_cache));
++#endif
+     int interrupt = (CPU_HAS_SINGLE_STEP ? cpu_single_step : cpu_step_to_interrupt)(cpu, tlb);
+     cpu->trapno = interrupt;
+     __atomic_sub_fetch(&asbestos->active_threads, 1, __ATOMIC_RELAXED);
+@@ -1311,7 +1359,7 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+         // (The jetsam list will still get drained by whichever thread wins.)
+         if (write_wrtrylock(&asbestos->jetsam_lock)) {
+             lock(&asbestos->lock);
+-            fiber_free_jetsam(asbestos);
++            fiber_free_jetsam(asbestos, true);
+             unlock(&asbestos->lock);
+             write_wrunlock(&asbestos->jetsam_lock);
+         }
+@@ -1319,6 +1367,19 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
+         unlock(&asbestos->lock);
+     }
+ 
++#if defined(ISH_JIT) && defined(ISH_JIT_RECYCLE_EXPERIMENT)
++    if (admitted) {
++        // No fiber return/trampoline can be pending on this call's stack.
++        // Persistent frames are not roots: drop stream pointers on exit;
++        // step entry/dispatch also discards caches before any use.
++        if (tlb->frame) {
++            tlb->frame->last_block = NULL;
++            tlb->frame->fault_stream = 0;
++            memset(tlb->frame->ret_cache, 0, sizeof(tlb->frame->ret_cache));
++        }
++        jit_recycle_leave();
++    }
++#endif
+     return interrupt;
+ }
+ 
+diff --git a/asbestos/asbestos.h b/asbestos/asbestos.h
+index 0f0027b..19c3df3 100644
+--- a/asbestos/asbestos.h
++++ b/asbestos/asbestos.h
+@@ -86,7 +86,10 @@ struct fiber_block {
+     uint32_t native_link_orig[2];
+     uint32_t *native_loop;      // self-loop block: head of the promoted loop body
+     uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
+-    void *jit_ctx;              // PIC: module context the native code runs with (x29)
++    union {                    // disjoint modes; preserve the PIC/AOT ABI
++        void *jit_ctx;          // PIC: module context the native code runs with (x29)
++        struct jit_span *jit_spans; // experimental non-PIC: owned native segments
++    };
+     unsigned jit_idx;           // PIC: its translation's slot in that context
+ #endif
+ 
+@@ -99,6 +102,8 @@ extern volatile bool g_trace_highbits;
+ // Create a new asbestos
+ struct asbestos *asbestos_new(struct mmu *mmu);
+ void asbestos_free(struct asbestos *asbestos);
++// Only for the final guest MM owner while holding mem->lock for write.
++void asbestos_free_final(struct asbestos *asbestos);
+ 
+ // Invalidate all fiber blocks in pages start (inclusive) to end (exclusive).
+ // Locks the asbestos. Should only be called by memory.c in conjunction with
+diff --git a/asbestos/guest-arm64/jit-arena.h b/asbestos/guest-arm64/jit-arena.h
+new file mode 100644
+index 0000000..a8ecc78
+--- /dev/null
++++ b/asbestos/guest-arm64/jit-arena.h
+@@ -0,0 +1,140 @@
++// Internal JIT code ownership and admission; the arena itself never moves.
++#pragma once
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++struct jit_span {
++    struct jit_span *next;
++    size_t off, size;
++};
++
++struct jit_arena {
++    pthread_mutex_t lock;
++    size_t used, limit;   // used starts after all immortal stubs
++    size_t active;
++    struct jit_span *retired, *available;
++    size_t pending_bytes, free_bytes;
++    uint64_t reclaimed, reused, misses;
++    size_t quarantined;
++};
++
++static inline void jit_arena_enter(struct jit_arena *a) {
++    pthread_mutex_lock(&a->lock);
++    if (a->active == SIZE_MAX)
++        abort();
++    a->active++;
++    pthread_mutex_unlock(&a->lock);
++}
++
++// No waiter or draining state: threads do not wait for other runners to exit.
++// A cancelled/abandoned execution deliberately leaves its admission pinned.
++static inline void jit_arena_leave(struct jit_arena *a) {
++    pthread_mutex_lock(&a->lock);
++    if (!a->active)
++        abort();
++    if (--a->active == 0) {
++        // Cap the work spent under the admission lock at a single safe
++        // point. Unprocessed spans stay retired until another quiet point.
++        for (unsigned i = 0; i < 64 && a->retired; i++) {
++            struct jit_span *s = a->retired;
++            a->retired = s->next;
++            struct jit_span **p = &a->available, *prev = NULL;
++            while (*p && (*p)->off < s->off) {
++                prev = *p;
++                p = &prev->next;
++            }
++            a->pending_bytes -= s->size;
++            a->free_bytes += s->size;
++            a->reclaimed++;
++            if ((prev && prev->off + prev->size > s->off) ||
++                    (*p && s->off + s->size > (*p)->off))
++                abort(); // corrupt ownership: never allow overlapping live allocations
++            s->next = *p;
++            *p = s;
++            if (s->next && s->off + s->size == s->next->off) {
++                struct jit_span *next = s->next;
++                s->size += next->size;
++                s->next = next->next;
++                free(next);
++            }
++            if (prev && prev->off + prev->size == s->off) {
++                prev->size += s->size;
++                prev->next = s->next;
++                free(s);
++            }
++        }
++    }
++    pthread_mutex_unlock(&a->lock);
++}
++
++static inline void jit_arena_retire(struct jit_arena *a, struct jit_span *spans) {
++    if (!spans)
++        return;
++    pthread_mutex_lock(&a->lock);
++    while (spans) {
++        struct jit_span *next = spans->next;
++        spans->next = a->retired;
++        a->retired = spans;
++        a->pending_bytes += spans->size;
++        spans = next;
++    }
++    pthread_mutex_unlock(&a->lock);
++}
++
++// The caller cannot certify final MM ownership. Forget the descriptors,
++// but never return the corresponding code addresses to the allocator.
++static inline void jit_arena_quarantine(struct jit_arena *a, struct jit_span *spans) {
++    size_t bytes = 0;
++    while (spans) {
++        struct jit_span *next = spans->next;
++        bytes += spans->size;
++        free(spans);
++        spans = next;
++    }
++    pthread_mutex_lock(&a->lock);
++    a->quarantined += bytes;
++    pthread_mutex_unlock(&a->lock);
++}
++
++// A successful allocation always has a descriptor; OOM does not touch the
++// arena. Allocation is first-fit from grace-complete spans, then bump space.
++static inline struct jit_span *jit_arena_take(struct jit_arena *a, size_t bytes) {
++    if (!bytes || bytes > SIZE_MAX - 15)
++        return NULL;
++    size_t size = (bytes + 15) & ~(size_t) 15;
++    struct jit_span *s = malloc(sizeof(*s));
++    if (!s)
++        return NULL;
++    s->size = size;
++    s->next = NULL;
++    pthread_mutex_lock(&a->lock);
++    struct jit_span **p = &a->available;
++    while (*p && (*p)->size < size)
++        p = &(*p)->next;
++    if (!a->active || (!*p && size > a->limit - a->used)) {
++        a->misses++;
++        pthread_mutex_unlock(&a->lock);
++        free(s);
++        return NULL;
++    }
++    if (*p) {
++        struct jit_span *f = *p;
++        s->off = f->off;
++        f->off += size;
++        f->size -= size;
++        if (!f->size) {
++            *p = f->next;
++            free(f);
++        }
++        a->free_bytes -= size;
++        a->reused++;
++    } else {
++        s->off = a->used;
++        a->used += size;
++    }
++    pthread_mutex_unlock(&a->lock);
++    return s;
++}
+diff --git a/asbestos/guest-arm64/jit.c b/asbestos/guest-arm64/jit.c
+index 7f5d672..b99b88e 100644
+--- a/asbestos/guest-arm64/jit.c
++++ b/asbestos/guest-arm64/jit.c
+@@ -6,6 +6,7 @@
+ 
+ #include <TargetConditionals.h>
+ #include <dlfcn.h>
++#include <errno.h>
+ #include <fnmatch.h>
+ #include <libkern/OSCacheControl.h>
+ #include <mach/mach.h>
+@@ -20,6 +21,7 @@
+ #include <sys/ucontext.h>
+ #include "kernel/diag.h"
+ #include "asbestos/guest-arm64/jit.h"
++#include "asbestos/guest-arm64/jit-arena.h"
+ #include "asbestos/guest-arm64/aot.h"
+ #include "asbestos/asbestos.h"
+ #include "emu/cpu.h"
+@@ -72,7 +74,7 @@ static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
+ 
+ // ---------------------------------------------------------------- code region
+ //
+-// One region, bump-allocated and never freed; branches between native code
++// One region, normally bump-allocated and never freed; branches between native code
+ // and to the exit stub stay within +-128MB. Every write goes through
+ // install_code() / patch_insn(), so the code is only ever written through
+ // `region + rw_delta`:
+@@ -86,6 +88,14 @@ static uint8_t *region;   // executable view
+ static intptr_t rw_delta; // writable view - executable view
+ static bool dual_map;
+ static _Atomic size_t region_used;
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++static _Atomic bool recycle_on;
++static __thread bool recycle_admitted;
++#else
++#define recycle_on false
++#define recycle_admitted false
++#endif
++static struct jit_arena recycle_arena = {.lock = PTHREAD_MUTEX_INITIALIZER};
+ static _Atomic bool region_full;   // an allocation failed: what came after runs as gadgets
+ 
+ #ifndef ISH_JIT_NO_EMIT   // AOT-only builds never map executable memory
+@@ -165,7 +175,9 @@ void jit_exec_ready(void) {
+ static void install_code(uint8_t *dst, const uint32_t *src, size_t n) {
+     jit_write_begin();
+     memcpy(dst + rw_delta, src, n * 4);
+-    sys_icache_invalidate(dst, n * 4);
++    if (recycle_on)
++        sys_dcache_flush(dst + rw_delta, n * 4);  // clean via the writing alias
++    sys_icache_invalidate(dst, n * 4);            // invalidate the executing alias
+     atomic_fetch_add_explicit(&st_bytes, n * 4, memory_order_relaxed);
+ }
+ 
+@@ -572,6 +584,8 @@ static void make_exit_stub(void) {
+         stub[n++] = 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC;   // str w15, [x1, #cycle]
+     stub[n++] = 0xD61F0100u;   // br x8
+     uint8_t *dst = region_alloc(n * 4);
++    if (!dst)
++        return;
+     install_code(dst, stub, n);
+     exit_stub = (uintptr_t) dst;
+     exit_stub_words = n;
+@@ -1239,20 +1253,23 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
+             emit_exit(e, stub_pos[s] == first_pos ? orig_first : b->code[stub_pos[s]]);
+         }
+     }
+-    uint8_t *dst = e->fail ? NULL : region_alloc(e->n * 4);
++    if (e->fail || (recycle_on && (e->loop || e->record)))
++        return NULL;
++    struct jit_span *span = recycle_admitted ? jit_arena_take(&recycle_arena, e->n * 4) : NULL;
++    uint8_t *dst = recycle_on ? (span ? region + span->off : NULL) : region_alloc(e->n * 4);
+     if (!dst)
+         return NULL;
+     for (unsigned i = 0; i < e->nfix; i++) {
+         if (e->fix[i].kind == 4) {   // absolute target (a shared stub)
+             int64_t d = (int64_t) e->fix[i].abs - (int64_t) ((uintptr_t) dst + 4 * e->fix[i].at);
+-            if (!fits(d >> 2, 26)) return NULL;
++            if (!fits(d >> 2, 26)) goto discard;
+             e->buf[e->fix[i].at] = ENC_B(d);
+             if (e->record) {
+                 unsigned n = e->n;
+                 e->n = e->fix[i].at;
+                 add_rel(e, REL_EXIT, e->fix[i].stub);
+                 e->n = n;
+-                if (e->fail) return NULL;
++                if (e->fail) goto discard;
+             }
+             continue;
+         }
+@@ -1262,11 +1279,17 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
+         uint32_t enc;
+         if (e->fix[i].kind == 0) enc = ENC_B(d);
+         else {
+-            if (!fits(d >> 2, 19)) return NULL;
++            if (!fits(d >> 2, 19)) goto discard;
+             enc = 0x54000000u | ((uint32_t) (d >> 2) & 0x7ffff) << 5 | (e->fix[i].kind == 1 ? 1u : 8u);  // ne / hi
+         }
+         e->buf[e->fix[i].at] = enc;
+     }
++    // Attach before publishing any host address. The block can own many
++    // segments, and no reclamation-time allocation is needed.
++    if (span) {
++        span->next = b->jit_spans;
++        b->jit_spans = span;
++    }
+     install_code(dst, e->buf, e->n);
+     if (e->loop) {
+         b->native_loop = (uint32_t *) (dst + 4 * e->loop_head);
+@@ -1274,7 +1297,7 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
+         atomic_fetch_add_explicit(&st_loops, 1, memory_order_relaxed);
+     }
+     for (int i = 0; i < 2; i++)
+-        if (e->link_at[i] >= 0) {
++        if (!recycle_on && e->link_at[i] >= 0) {
+             b->native_link[i] = (uint32_t *) (dst + 4 * e->link_at[i]);
+             b->native_link_orig[i] = e->buf[e->link_at[i]];
+         }
+@@ -1284,9 +1307,11 @@ static uint8_t *finish_native(struct em *e, struct fiber_block *b, uintptr_t ori
+     if (first_pos == 0 && n_pinned)
+         __atomic_store_n(&b->native_entry, (uintptr_t) dst + entry_off(), __ATOMIC_RELEASE);
+     return dst;
+-}
+-
+ 
++discard:
++    jit_arena_retire(&recycle_arena, span); // no host address escaped
++    return NULL;
++}
+ 
+ // *site: expected -> v, atomically; false if it held something else.
+ static bool claim_u64(uint64_t *site, uint64_t expected, uint64_t v) {
+@@ -1869,7 +1894,9 @@ static bool is_pure_const(uint32_t x) {
+ 
+ // Translate the block-ending unit (optional leading instruction + branch).
+ static bool emit_block_end(struct em *e, struct fiber_block *b, const struct jit_unit *u) {
+-    if (u->n == 0 || u->follow)
++    // Keep all exits that could consult a cache/link in gadget dispatch.
++    // Native segments within one block are published together.
++    if (recycle_on || u->n == 0 || u->follow)
+         return false;
+     e->locked = 0;
+     for (unsigned k = 0; k + 1 < u->n; k++) {
+@@ -2302,7 +2329,14 @@ static bool one_mapping(const struct jit_units *U, int mod, uint64_t base) {
+     return true;
+ }
+ 
+-void jit_block_free(struct fiber_block *b) {
++void jit_block_free(struct fiber_block *b, bool recyclable) {
++    if (recycle_on) {
++        if (recyclable)
++            jit_arena_retire(&recycle_arena, b->jit_spans);
++        else if (b->jit_spans)
++            jit_arena_quarantine(&recycle_arena, b->jit_spans);
++        return;
++    }
+     struct jit_ctx *ctx = b->jit_ctx;
+     if (!ctx || !pic_on)
+         return;
+@@ -3058,6 +3092,8 @@ static void jit_translate(struct fiber_block *b, const struct jit_units *U, stru
+ // registers, so copy them from the signal context into cpu_state before the
+ // crash-recovery path re-runs the block.
+ bool jit_crash_sync(void *ucontext) {
++    // The experiment emits no promoted or pinned state. Never consult the
++    // signal-side loop map for an address that might have changed ownership.
+     if (!region || n_pinned <= 0)
+         return false;
+     ucontext_t *uc = ucontext;
+@@ -3521,7 +3557,15 @@ size_t jit_describe(char *buf, size_t size) {
+                        aot_only ? "AOT images only (no executable memory)" :
+                        pic_on ? "JIT, position-independent" : "JIT";
+     OUT("mode: %s\n", mode);
+-    if (jit_on && !aot_only)
++    if (recycle_on) {
++        pthread_mutex_lock(&recycle_arena.lock);
++        OUT("JIT recycle: bump=%zu/%zu available=%zu pending=%zu quarantined=%zu runners=%zu "
++            "reclaimed=%llu reused=%llu misses=%llu\n", recycle_arena.used, recycle_arena.limit,
++            recycle_arena.free_bytes, recycle_arena.pending_bytes, recycle_arena.quarantined,
++            recycle_arena.active, (unsigned long long) recycle_arena.reclaimed,
++            (unsigned long long) recycle_arena.reused, (unsigned long long) recycle_arena.misses);
++        pthread_mutex_unlock(&recycle_arena.lock);
++    } else if (jit_on && !aot_only)
+         OUT("code region: %.1f of %u MB used%s\n",
+             (region_full ? REGION_SIZE : (size_t) region_used) / 1048576.0, REGION_SIZE >> 20,
+             region_full ? " (full: blocks compiled since run as gadgets)" : "");
+@@ -3573,7 +3617,7 @@ void jit_report(void) {
+     if (!jit_on)
+         return;
+     const char *dump = getenv("ISH_JIT_DUMP");
+-    if (dump) {
++    if (dump && !recycle_on) {
+         FILE *f = fopen(dump, "wb");
+         if (f) {
+             uint64_t base = (uint64_t) (uintptr_t) region, used = region_used;
+@@ -3604,6 +3648,16 @@ void jit_report(void) {
+ 
+ static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+ 
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++static pthread_once_t recycle_request_once = PTHREAD_ONCE_INIT;
++static bool recycle_requested;
++
++static void jit_read_recycle_request(void) {
++    const char *v = getenv("ISH_JIT_RECYCLE");
++    recycle_requested = v && strcmp(v, "1") == 0;
++}
++#endif
++
+ static void jit_init(void) {
+     if (env_off("ISH_JIT"))
+         return;
+@@ -3629,6 +3683,36 @@ static void jit_init(void) {
+     pic_on = pic ? pic[0] == '1' : have_images;
+     if (!have_region)
+         pic_on = true;
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++    pthread_once(&recycle_request_once, jit_read_recycle_request);
++    bool recycle = recycle_requested;
++    const char *limit_env = getenv("ISH_JIT_RECYCLE_BYTES");
++    size_t limit = REGION_SIZE;
++    if (recycle && limit_env) {
++        char *end;
++        errno = 0;
++        unsigned long long n = strtoull(limit_env, &end, 10);
++        if (limit_env[0] < '0' || limit_env[0] > '9' || *end || errno ||
++                n < 4096 || n > REGION_SIZE || (n & 15))
++            recycle = false;
++        else
++            limit = (size_t) n;
++    }
++#ifdef ISH_GADGET_PROFILE
++    recycle = false;
++#endif
++    recycle = recycle && have_region && dual_map && !pic_on && !have_images &&
++        !getenv("ISH_JIT_AOT_ONLY") && !getenv("ISH_JIT_RECORD") &&
++        !getenv("ISH_JIT_MAP") && !getenv("ISH_JIT_DUMP");
++    if (recycle) {
++        recycle_arena.limit = limit;
++        // Do not produce a loopmap or a native link site holding a target.
++        pin_on = false;
++        loop_off = link_off = true;
++    } else if (recycle_requested) {
++        fprintf(stderr, "JIT recycle rejected: requires dual-map non-PIC/no-AOT, no map/dump/record, valid limit\n");
++    }
++#endif
+     pin_init(pin_on);
+     cm_on = getenv("ISH_JIT_MAP") != NULL;
+     rec_file = pic_on && have_region ? getenv("ISH_JIT_RECORD") : NULL;
+@@ -3638,6 +3722,17 @@ static void jit_init(void) {
+         if (pic_on && n_pinned && !env_off("ISH_JIT_STUBS"))
+             make_stubs();
+         jit_exec_ready();
++        if (!exit_stub)
++            return;
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++        if (recycle) {
++            // Shared exit stub is forever outside the allocator. Clean it
++            // through both aliases just like a segment, before publication.
++            sys_dcache_flush((uint8_t *) exit_stub + rw_delta, exit_stub_words * 4);
++            sys_icache_invalidate((uint8_t *) exit_stub, exit_stub_words * 4);
++            recycle_arena.used = region_used;
++        }
++#endif
+     }
+     if (pic_on)
+         aot_init();
+@@ -3648,6 +3743,41 @@ static void jit_init(void) {
+     if (aot_only && !aot_nimages)
+         return;
+     jit_on = true;
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++    // Publish immutable mode/arena bounds only after the stub is installed.
++    recycle_on = recycle;
++#endif
++}
++
++bool jit_recycle_enter(void) {
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++    // Initialize before *any* caller can produce a prebuilt or cached block.
++    pthread_once(&recycle_request_once, jit_read_recycle_request);
++    if (!recycle_requested)
++        return false;
++    pthread_once(&init_once, jit_init);
++    if (recycle_on) {
++        if (recycle_admitted)
++            abort(); // unexpected recursion/nonlocal exit, native roots unknown
++        jit_arena_enter(&recycle_arena);
++        recycle_admitted = true;
++        return true;
++    }
++#endif
++    return false;
++}
++
++void jit_recycle_leave(void) {
++#ifdef ISH_JIT_RECYCLE_EXPERIMENT
++    if (!recycle_admitted)
++        abort();
++    recycle_admitted = false;
++    jit_arena_leave(&recycle_arena);
++#endif
++}
++
++bool jit_recycle_active(void) {
++    return recycle_on;
+ }
+ 
+ // Per-thread scratch: the units of the block being compiled and the emitter.
+@@ -3711,7 +3841,10 @@ void jit_block_init(struct fiber_block *b) {
+     b->native_link[0] = b->native_link[1] = NULL;
+     b->native_loop = NULL;
+     b->native_entry = 0;
+-    b->jit_ctx = NULL;
++    if (recycle_on)
++        b->jit_spans = NULL;
++    else
++        b->jit_ctx = NULL;
+     b->jit_idx = 0;
+ }
+ 
+diff --git a/asbestos/guest-arm64/jit.h b/asbestos/guest-arm64/jit.h
+index cc9d46a..93dd02c 100644
+--- a/asbestos/guest-arm64/jit.h
++++ b/asbestos/guest-arm64/jit.h
+@@ -74,7 +74,7 @@ void jit_block_init(struct fiber_block *block);
+ // is free for another block. A slot has one owner at a time, so a direct link
+ // into its translation, made while the owner was the successor, always finds
+ // the owner there.
+-void jit_block_free(struct fiber_block *block);
++void jit_block_free(struct fiber_block *block, bool recyclable);
+ struct asbestos;
+ // The address space is going away: release its module contexts.
+ void jit_asbestos_free(struct asbestos *asbestos);
+@@ -96,6 +96,10 @@ bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to);
+ // Leave the thread's JIT write mode (if a compile or link entered it) before
+ // running guest code.
+ void jit_exec_ready(void);
++// An outer execution owns admission until all native continuations are gone.
++bool jit_recycle_enter(void);
++void jit_recycle_leave(void);
++bool jit_recycle_active(void);
+ 
+ // Module and file offset of guest address pc in the address space of tlb, the
+ // same in every process (-1: not in a module), and a module's path: the block
+diff --git a/kernel/memory.c b/kernel/memory.c
+index 088bcf3..ebfc8cd 100644
+--- a/kernel/memory.c
++++ b/kernel/memory.c
+@@ -93,7 +93,7 @@ void mem_destroy(struct mem *mem) {
+     }
+     // [T-ish-mm-double-destroy-crash] Null out after free so a racing
+     // second cleanup path can't dereference a stale pointer.
+-    asbestos_free(mem->mmu.asbestos);
++    asbestos_free_final(mem->mmu.asbestos);
+     mem->mmu.asbestos = NULL;
+     pt_node_free(mem->pgdir, 0);
+     mem->pgdir = NULL;
+diff --git a/tests/regress/jit_arena_host.c b/tests/regress/jit_arena_host.c
+new file mode 100644
+index 0000000..f09ab99
+--- /dev/null
++++ b/tests/regress/jit_arena_host.c
+@@ -0,0 +1,82 @@
++/* Host allocator/protocol test; never maps or executes machine code. */
++#include <assert.h>
++#include <sched.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static _Atomic int fail_alloc;
++static void *test_malloc(size_t n) {
++    return atomic_exchange(&fail_alloc, 0) ? NULL : malloc(n);
++}
++#define malloc test_malloc
++#include "asbestos/guest-arm64/jit-arena.h"
++#undef malloc
++
++static struct jit_arena a = {.lock = PTHREAD_MUTEX_INITIALIZER, .used = 64, .limit = 128};
++static _Atomic int phase;
++
++static void *other_runner(void *unused) {
++    (void) unused;
++    jit_arena_enter(&a);
++    atomic_store(&phase, 1);
++    while (atomic_load(&phase) != 2)
++        sched_yield();
++    jit_arena_leave(&a);
++    return NULL;
++}
++
++int main(void) {
++    unsigned char mapping[128];
++    memset(mapping, 0xab, sizeof(mapping));
++    assert(!jit_arena_take(&a, 1)); // not admitted
++    assert(a.used == 64);
++    jit_arena_enter(&a);
++    assert(!jit_arena_take(&a, 0));
++    assert(!jit_arena_take(&a, SIZE_MAX));
++    atomic_store(&fail_alloc, 1);
++    assert(!jit_arena_take(&a, 1));
++    assert(a.used == 64);
++    struct jit_span *first = jit_arena_take(&a, 1), *second = jit_arena_take(&a, 17);
++    struct jit_span *uncertain = jit_arena_take(&a, 1);
++    assert(first && first->off == 64 && first->size == 16);
++    assert(second && second->off == 80 && second->size == 32);
++    assert(uncertain && uncertain->off == 112);
++    assert(a.used == a.limit && !jit_arena_take(&a, 1));
++    memset(mapping + first->off, 0x11, first->size);
++    memset(mapping + second->off, 0x22, second->size);
++
++    pthread_t thread;
++    assert(!pthread_create(&thread, NULL, other_runner, NULL));
++    while (atomic_load(&phase) != 1)
++        sched_yield();
++    first->next = second; // a multi-segment owner
++    jit_arena_retire(&a, first);
++    jit_arena_quarantine(&a, uncertain);
++    jit_arena_leave(&a);
++    jit_arena_enter(&a);
++    assert(!jit_arena_take(&a, 1)); // a different runner still owns admission
++    assert(a.pending_bytes == 48 && a.reclaimed == 0 && a.quarantined == 16);
++    jit_arena_leave(&a);
++    atomic_store(&phase, 2);
++    assert(!pthread_join(thread, NULL));
++    assert(a.pending_bytes == 0 && a.free_bytes == 48 && a.reclaimed == 2);
++
++    for (int i = 0; i < 100; i++) {
++        jit_arena_enter(&a);
++        struct jit_span *s = jit_arena_take(&a, 48);
++        assert(s && s->off == 64 && s->size == 48); // exact same address, coalesced
++        memset(mapping + s->off, i, s->size);
++        assert(!jit_arena_take(&a, 1)); // quarantine not reused
++        jit_arena_retire(&a, s);
++        assert(!jit_arena_take(&a, 1)); // forced to wait for a new grace period
++        jit_arena_leave(&a);
++    }
++    assert(a.reused == 100 && a.reclaimed == 102 && a.used == 128);
++    for (size_t i = 0; i < sizeof(mapping); i++)
++        assert(mapping[i] == (i >= 64 && i < 112 ? 99 : 0xab));
++    free(a.available);
++    pthread_mutex_destroy(&a.lock);
++    puts("PASS: JIT arena bounds/OOM, multi-span retirement, concurrent grace, coalescing, repeated address reuse, stub/quarantine preservation");
++}
