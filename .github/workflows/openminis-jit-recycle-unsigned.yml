@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 100
     defaults:
       run:
@@ -28,7 +28,6 @@ jobs:
       PATCH_SHA256: 9a88f71aca8d17075a46a8712ae46a4906fe79daef680a7c07c8b069c13e4490
       VAD_SHA: b059608836a055dc0ce74ca2d0eeb19fc54cb7d4
       VAD_BINARY_SHA256: 00c4a8cd5a22e634f34d744eb06aa4494e12a5f9d4573989129a1f4c7e76d
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - name: Require an explicit exception for upstream's binary target
         env:
@@ -66,9 +65,10 @@ jobs:
       - name: Install official build prerequisites
         run: |
           test "$(uname -m)" = arm64
-          test -d "$DEVELOPER_DIR"
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          sdk_version=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $sdk_version"
+          test "${sdk_version%%.*}" -ge 27
           if ! xcrun -sdk iphoneos metal --version; then
             xcodebuild -downloadComponent MetalToolchain
           fi
